@@ -113,7 +113,10 @@ RDEPEND="${COMMON_DEPEND}
 	smartcard? ( app-crypt/p11-kit )
 "
 
-PATCHES=( "${FILESDIR}/${P}-rdp2tcp-shutdown.patch" )
+PATCHES=(
+	"${FILESDIR}/${P}-rdp2tcp-shutdown.patch"
+	"${FILESDIR}/${P}-invert-scroll.patch"
+)
 
 option() {
 	usex "$1" ON OFF
