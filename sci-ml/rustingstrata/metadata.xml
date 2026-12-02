@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE pkgmetadata SYSTEM "https://www.gentoo.org/dtd/metadata.dtd">
+<pkgmetadata>
+	<!-- maintainer-needed -->
+	<longdescription>
+		RustingStrata by Vasyl Trefilov runs GGUF models on the CPU or with
+		CUDA, Vulkan, or HIP acceleration.
+	</longdescription>
+	<use>
+		<flag name="cuda">Install the CUDA driver and NVRTC runtime dependencies</flag>
+		<flag name="rocm">Install the HIP runtime dependencies</flag>
+		<flag name="vulkan">Install the Vulkan loader for GPU inference</flag>
+	</use>
+	<upstream>
+		<remote-id type="github">RustingStudio/RustingStrata</remote-id>
+	</upstream>
+</pkgmetadata>
