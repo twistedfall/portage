@@ -1,0 +1,529 @@
+From 04db0951f1575caaa6a77dc16dcb1718d99a20e0 Mon Sep 17 00:00:00 2001
+From: Pro <twisted.fall@gmail.com>
+Date: Tue, 1 Dec 2026 21:47:02 +0100
+Subject: [PATCH] [client,common] add mouse scroll inversion option
+
+Allow each RDP session to reverse vertical and horizontal wheel input
+with /mouse:invert-scroll:on. Preserve the rotation magnitude when
+encoding input for the server and cover both desktop wheel send paths.
+Record the default wheel direction in the RDP settings fixtures.
+---
+ client/Windows/wf_event.c                          |   32 +++-----
+ client/common/client.c                             |   45 ++++++++---
+ client/common/cmdline.c                            |    5 +
+ client/common/cmdline.h                            |    9 +-
+ client/common/test/CMakeLists.txt                  |    2 
+ client/common/test/TestClientWheel.c               |   85 ++++++++++++++++++++
+ client/common/test/default-settings.json           |    1 
+ .../gateway-credentials-source-invalid.json        |    1 
+ ...teway-credentials-source-invalid.unchecked.json |    1 
+ .../gateway-credentials-source-smartcard.json      |    1 
+ ...way-credentials-source-smartcard.unchecked.json |    1 
+ client/common/test/rdp-testcases/test1.json        |    1 
+ .../common/test/rdp-testcases/test1.unchecked.json |    1 
+ client/common/test/rdp-testcases/test2.json        |    1 
+ .../common/test/rdp-testcases/test2.unchecked.json |    1 
+ client/common/test/rdp-testcases/test3.json        |    1 
+ .../common/test/rdp-testcases/test3.unchecked.json |    1 
+ client/common/test/testRdpFileUTF16.json           |    1 
+ client/common/test/testRdpFileUTF16.unchecked.json |    1 
+ client/common/test/testRdpFileUTF8.json            |    1 
+ client/common/test/testRdpFileUTF8.unchecked.json  |    1 
+ include/freerdp/settings_types_private.h           |    3 -
+ libfreerdp/common/settings_getters.c               |    7 ++
+ libfreerdp/common/settings_str.h                   |    1 
+ libfreerdp/core/test/settings_property_lists.h     |    1 
+ 25 files changed, 169 insertions(+), 36 deletions(-)
+ create mode 100644 client/common/test/TestClientWheel.c
+
+diff --git a/client/Windows/wf_event.c b/client/Windows/wf_event.c
+index 21150616e..48b86baa9 100644
+--- a/client/Windows/wf_event.c
++++ b/client/Windows/wf_event.c
+@@ -277,32 +277,24 @@ void wf_event_focus_in(wfContext* wfc)
+ static BOOL wf_event_process_WM_MOUSEWHEEL(wfContext* wfc, HWND hWnd, UINT Msg, WPARAM wParam,
+                                            LPARAM lParam, BOOL horizontal, INT32 x, INT32 y)
+ {
+-	int delta;
+-	UINT16 flags = 0;
+-	rdpInput* input;
+-
+ 	WINPR_ASSERT(wfc);
+-
+-	input = wfc->common.context.input;
+-	WINPR_ASSERT(input);
++	WINPR_ASSERT(wfc->common.context.input);
+ 
+ 	DefWindowProc(hWnd, Msg, wParam, lParam);
+-	delta = ((signed short)HIWORD(wParam)); /* GET_WHEEL_DELTA_WPARAM(wParam); */
++	int delta = GET_WHEEL_DELTA_WPARAM(wParam);
++	const UINT16 flags = horizontal ? PTR_FLAGS_HWHEEL : PTR_FLAGS_WHEEL;
+ 
+-	if (horizontal)
+-		flags |= PTR_FLAGS_HWHEEL;
+-	else
+-		flags |= PTR_FLAGS_WHEEL;
+-
+-	if (delta < 0)
++	do
+ 	{
+-		flags |= PTR_FLAGS_WHEEL_NEGATIVE;
+-		/* 9bit twos complement, delta already negative */
+-		delta = 0x100 + delta;
+-	}
++		/* A single Windows event can carry more than one RDP rotation field can hold. */
++		const int step = MAX(-0x100, MIN(0xFF, delta));
++		const UINT16 rotation = (UINT16)(step & WheelRotationMask);
++		if (!wf_scale_mouse_event(wfc, flags | rotation, x, y))
++			return FALSE;
++		delta -= step;
++	} while (delta != 0);
+ 
+-	flags |= delta;
+-	return wf_scale_mouse_event(wfc, flags, x, y);
++	return TRUE;
+ }
+ 
+ static void wf_sizing(wfContext* wfc, WPARAM wParam, LPARAM lParam)
+diff --git a/client/common/client.c b/client/common/client.c
+index 056e10606..eec4cc28e 100644
+--- a/client/common/client.c
++++ b/client/common/client.c
+@@ -2122,19 +2122,11 @@ void freerdp_client_OnChannelDisconnectedEventHandler(void* context,
+ #endif
+ }
+ 
+-BOOL freerdp_client_send_wheel_event(rdpClientContext* cctx, UINT16 mflags)
++WINPR_ATTR_NODISCARD
++static BOOL send_wheel_event(rdpClientContext* cctx, UINT16 mflags)
+ {
+ 	BOOL handled = FALSE;
+ 
+-	WINPR_ASSERT(cctx);
+-	WINPR_ASSERT(requireRdpClientContext(&cctx->context));
+-	if (!cctx || !requireRdpClientContext(&cctx->context))
+-		return FALSE;
+-
+-	const CONNECTION_STATE state = freerdp_get_state(&cctx->context);
+-	if (state != CONNECTION_STATE_ACTIVE)
+-		return TRUE;
+-
+ #if defined(CHANNEL_AINPUT_CLIENT)
+ 	/* The channel thread resets this when the server closes the channel, only read it once */
+ 	AInputClientContext* ainput = cctx->ainput;
+@@ -2178,6 +2170,35 @@ BOOL freerdp_client_send_wheel_event(rdpClientContext* cctx, UINT16 mflags)
+ 	return TRUE;
+ }
+ 
++WINPR_ATTR_NODISCARD
++static BOOL send_inverted_wheel_event(rdpClientContext* cctx, UINT16 mflags)
++{
++	const UINT16 rotation = mflags & WheelRotationMask;
++	const UINT16 flags = mflags & ~WheelRotationMask;
++	/* The signed 9-bit rotation cannot represent +256 in a single event. */
++	if (rotation == PTR_FLAGS_WHEEL_NEGATIVE)
++		return send_wheel_event(cctx, flags | 0xFF) && send_wheel_event(cctx, flags | 1);
++
++	return send_wheel_event(cctx, flags | (UINT16)((-rotation) & WheelRotationMask));
++}
++
++BOOL freerdp_client_send_wheel_event(rdpClientContext* cctx, UINT16 mflags)
++{
++	WINPR_ASSERT(cctx);
++	WINPR_ASSERT(requireRdpClientContext(&cctx->context));
++	if (!cctx || !requireRdpClientContext(&cctx->context))
++		return FALSE;
++
++	const CONNECTION_STATE state = freerdp_get_state(&cctx->context);
++	if (state != CONNECTION_STATE_ACTIVE)
++		return TRUE;
++
++	if (freerdp_settings_get_bool(cctx->context.settings, FreeRDP_MouseInvertScroll))
++		return send_inverted_wheel_event(cctx, mflags);
++
++	return send_wheel_event(cctx, mflags);
++}
++
+ #if defined(CHANNEL_AINPUT_CLIENT)
+ WINPR_ATTR_NODISCARD
+ static inline BOOL ainput_send_diff_event(AInputClientContext* ainput, UINT64 flags, INT32 x,
+@@ -2223,6 +2244,10 @@ BOOL freerdp_client_send_button_event(rdpClientContext* cctx, BOOL relative, UIN
+ 	if (state != CONNECTION_STATE_ACTIVE)
+ 		return TRUE;
+ 
++	if ((mflags & (PTR_FLAGS_WHEEL | PTR_FLAGS_HWHEEL)) &&
++	    freerdp_settings_get_bool(cctx->context.settings, FreeRDP_MouseInvertScroll))
++		return send_inverted_wheel_event(cctx, mflags);
++
+ 	if (mflags & PTR_FLAGS_BUTTON1)
+ 		cctx->pressed_buttons[0] = mflags & PTR_FLAGS_DOWN;
+ 	if (mflags & PTR_FLAGS_BUTTON2)
+diff --git a/client/common/cmdline.c b/client/common/cmdline.c
+index 800e16eb4..4ca2e0372 100644
+--- a/client/common/cmdline.c
++++ b/client/common/cmdline.c
+@@ -3972,6 +3972,11 @@ static int parse_mouse_options(rdpSettings* settings, const COMMAND_LINE_ARGUMEN
+ 					if (!freerdp_settings_set_bool(settings, FreeRDP_GrabMouse, val))
+ 						rc = COMMAND_LINE_ERROR_UNEXPECTED_VALUE;
+ 				}
++				else if (option_starts_with("invert-scroll", cur))
++				{
++					if (!freerdp_settings_set_bool(settings, FreeRDP_MouseInvertScroll, val))
++						rc = COMMAND_LINE_ERROR_UNEXPECTED_VALUE;
++				}
+ 			}
+ 
+ 			if (rc != 0)
+diff --git a/client/common/cmdline.h b/client/common/cmdline.h
+index 82629f70d..ec3b6472e 100644
+--- a/client/common/cmdline.h
++++ b/client/common/cmdline.h
+@@ -358,11 +358,12 @@ static const COMMAND_LINE_ARGUMENT_A global_cmd_args[] = {
+ 	  "Send mouse motion events" },
+ 	{ "mouse-relative", COMMAND_LINE_VALUE_BOOL, nullptr, BoolValueFalse, nullptr, -1, nullptr,
+ 	  "Send mouse motion with relative addressing" },
+-	{ "mouse", COMMAND_LINE_VALUE_REQUIRED, "[relative:[on|off],grab:[on|off]]", nullptr, nullptr,
+-	  -1, nullptr,
++	{ "mouse", COMMAND_LINE_VALUE_REQUIRED,
++	  "[relative:[on|off],grab:[on|off],invert-scroll:[on|off]]", nullptr, nullptr, -1, nullptr,
+ 	  "Mouse related options:\n"
+-	  " * relative:   send relative mouse movements if supported by server\n"
+-	  " * grab:       grab the mouse if within the window" },
++	  " * relative:      send relative mouse movements if supported by server\n"
++	  " * grab:          grab the mouse if within the window\n"
++	  " * invert-scroll: reverse vertical and horizontal scrolling (default: off)" },
+ #if defined(CHANNEL_TSMF_CLIENT)
+ 	{ "multimedia", COMMAND_LINE_VALUE_OPTIONAL, "[sys:<sys>,][dev:<dev>,][decoder:<decoder>]",
+ 	  nullptr, nullptr, -1, "mmr", "[DEPRECATED], use /video] Redirect multimedia (video)" },
+diff --git a/client/common/test/CMakeLists.txt b/client/common/test/CMakeLists.txt
+index f6d35b681..6e6106afb 100644
+--- a/client/common/test/CMakeLists.txt
++++ b/client/common/test/CMakeLists.txt
+@@ -16,7 +16,7 @@ set(${MODULE_PREFIX}_TESTS
+     TestClientMonitorScale.c
+ )
+ if(BUILD_TESTING_INTERNAL)
+-  list(APPEND ${MODULE_PREFIX}_TESTS TestClientTouch.c)
++  list(APPEND ${MODULE_PREFIX}_TESTS TestClientTouch.c TestClientWheel.c)
+ endif()
+ 
+ set(FUZZERS TestFuzzClientRdpFile.c)
+diff --git a/client/common/test/TestClientWheel.c b/client/common/test/TestClientWheel.c
+new file mode 100644
+index 000000000..082d795d7
+--- /dev/null
++++ b/client/common/test/TestClientWheel.c
+@@ -0,0 +1,85 @@
++#include <stdio.h>
++
++#include <freerdp/client.h>
++#include <freerdp/client/cmdline.h>
++#include <freerdp/input.h>
++
++#include "../../../libfreerdp/core/connection.h"
++
++static UINT16 events[2];
++static size_t event_count;
++
++static BOOL record_mouse(WINPR_ATTR_UNUSED rdpInput* input, UINT16 flags,
++                         WINPR_ATTR_UNUSED UINT16 x, WINPR_ATTR_UNUSED UINT16 y)
++{
++	if (event_count >= ARRAYSIZE(events))
++		return FALSE;
++	events[event_count++] = flags;
++	return TRUE;
++}
++
++static BOOL expect_input(rdpClientContext* cctx, BOOL via_button, UINT16 flags, UINT16 first,
++                         UINT16 second)
++{
++	event_count = 0;
++	const BOOL sent = via_button ? freerdp_client_send_button_event(cctx, FALSE, flags, 10, 20)
++	                             : freerdp_client_send_wheel_event(cctx, flags);
++	const size_t expected_count = (second != 0) ? 2 : 1;
++	if (sent && (event_count == expected_count) && (events[0] == first) &&
++	    ((expected_count == 1) || (events[1] == second)))
++		return TRUE;
++
++	fprintf(stderr, "Unexpected mouse events for flags 0x%04" PRIx16 "\n", flags);
++	return FALSE;
++}
++
++static BOOL parse_mouse_option(rdpSettings* settings, char* option)
++{
++	char name[] = "freerdp";
++	char server[] = "/v:localhost";
++	char* args[] = { name, server, option, nullptr };
++	return freerdp_client_settings_parse_command_line(settings, 3, args, FALSE) == 0;
++}
++
++int TestClientWheel(WINPR_ATTR_UNUSED int argc, WINPR_ATTR_UNUSED char* argv[])
++{
++	int rc = -1;
++	RDP_CLIENT_ENTRY_POINTS entry = WINPR_C_ARRAY_INIT;
++	entry.Version = RDP_CLIENT_INTERFACE_VERSION;
++	entry.Size = sizeof(entry);
++	entry.ContextSize = sizeof(rdpClientContext);
++
++	rdpContext* context = freerdp_client_context_new(&entry);
++	if (!context)
++		return -1;
++	rdpClientContext* cctx = (rdpClientContext*)context;
++
++	if (!rdp_client_transition_to_state(context->rdp, CONNECTION_STATE_ACTIVE))
++		goto fail;
++	context->input->MouseEvent = record_mouse;
++
++	const UINT16 up = PTR_FLAGS_WHEEL | 0x78;
++	const UINT16 down = PTR_FLAGS_WHEEL | PTR_FLAGS_WHEEL_NEGATIVE | 0x88;
++	const UINT16 right = PTR_FLAGS_HWHEEL | 0x01;
++	const UINT16 left = PTR_FLAGS_HWHEEL | PTR_FLAGS_WHEEL_NEGATIVE | 0xFF;
++	const UINT16 click = PTR_FLAGS_DOWN | PTR_FLAGS_BUTTON1;
++
++	char enable[] = "/mouse:grab:on,invert-scroll:on";
++	char disable[] = "/mouse:invert-scroll:off";
++	if (!expect_input(cctx, FALSE, up, up, 0) || !expect_input(cctx, TRUE, left, left, 0) ||
++	    !parse_mouse_option(context->settings, enable) ||
++	    !freerdp_settings_get_bool(context->settings, FreeRDP_GrabMouse) ||
++	    !expect_input(cctx, FALSE, up, down, 0) || !expect_input(cctx, FALSE, down, up, 0) ||
++	    !expect_input(cctx, TRUE, right, left, 0) || !expect_input(cctx, TRUE, left, right, 0) ||
++	    !expect_input(cctx, FALSE, PTR_FLAGS_HWHEEL | PTR_FLAGS_WHEEL_NEGATIVE,
++	                  PTR_FLAGS_HWHEEL | 0xFF, right) ||
++	    !expect_input(cctx, TRUE, click, click, 0) ||
++	    !parse_mouse_option(context->settings, disable) ||
++	    !expect_input(cctx, FALSE, down, down, 0))
++		goto fail;
++
++	rc = 0;
++fail:
++	freerdp_client_context_free(context);
++	return rc;
++}
+diff --git a/client/common/test/default-settings.json b/client/common/test/default-settings.json
+--- a/client/common/test/default-settings.json
++++ b/client/common/test/default-settings.json
+@@ -94,6 +94,7 @@
+ 		"FreeRDP_Fullscreen": false,
+ 		"FreeRDP_GrabKeyboard": true,
+ 		"FreeRDP_Decorations": true,
++		"FreeRDP_MouseInvertScroll": false,
+ 		"FreeRDP_MouseMotion": true,
+ 		"FreeRDP_AsyncUpdate": false,
+ 		"FreeRDP_AsyncChannels": false,
+diff --git a/client/common/test/rdp-testcases/gateway-credentials-source-invalid.json b/client/common/test/rdp-testcases/gateway-credentials-source-invalid.json
+--- a/client/common/test/rdp-testcases/gateway-credentials-source-invalid.json
++++ b/client/common/test/rdp-testcases/gateway-credentials-source-invalid.json
+@@ -89,6 +89,7 @@
+ 		"FreeRDP_Fullscreen": false,
+ 		"FreeRDP_GrabKeyboard": true,
+ 		"FreeRDP_Decorations": true,
++		"FreeRDP_MouseInvertScroll": false,
+ 		"FreeRDP_MouseMotion": true,
+ 		"FreeRDP_AsyncUpdate": false,
+ 		"FreeRDP_AsyncChannels": false,
+diff --git a/client/common/test/rdp-testcases/gateway-credentials-source-invalid.unchecked.json b/client/common/test/rdp-testcases/gateway-credentials-source-invalid.unchecked.json
+--- a/client/common/test/rdp-testcases/gateway-credentials-source-invalid.unchecked.json
++++ b/client/common/test/rdp-testcases/gateway-credentials-source-invalid.unchecked.json
+@@ -89,6 +89,7 @@
+ 		"FreeRDP_Fullscreen": false,
+ 		"FreeRDP_GrabKeyboard": true,
+ 		"FreeRDP_Decorations": true,
++		"FreeRDP_MouseInvertScroll": false,
+ 		"FreeRDP_MouseMotion": true,
+ 		"FreeRDP_AsyncUpdate": false,
+ 		"FreeRDP_AsyncChannels": false,
+diff --git a/client/common/test/rdp-testcases/gateway-credentials-source-smartcard.json b/client/common/test/rdp-testcases/gateway-credentials-source-smartcard.json
+--- a/client/common/test/rdp-testcases/gateway-credentials-source-smartcard.json
++++ b/client/common/test/rdp-testcases/gateway-credentials-source-smartcard.json
+@@ -89,6 +89,7 @@
+ 		"FreeRDP_Fullscreen": false,
+ 		"FreeRDP_GrabKeyboard": true,
+ 		"FreeRDP_Decorations": true,
++		"FreeRDP_MouseInvertScroll": false,
+ 		"FreeRDP_MouseMotion": true,
+ 		"FreeRDP_AsyncUpdate": false,
+ 		"FreeRDP_AsyncChannels": false,
+diff --git a/client/common/test/rdp-testcases/gateway-credentials-source-smartcard.unchecked.json b/client/common/test/rdp-testcases/gateway-credentials-source-smartcard.unchecked.json
+--- a/client/common/test/rdp-testcases/gateway-credentials-source-smartcard.unchecked.json
++++ b/client/common/test/rdp-testcases/gateway-credentials-source-smartcard.unchecked.json
+@@ -89,6 +89,7 @@
+ 		"FreeRDP_Fullscreen": false,
+ 		"FreeRDP_GrabKeyboard": true,
+ 		"FreeRDP_Decorations": true,
++		"FreeRDP_MouseInvertScroll": false,
+ 		"FreeRDP_MouseMotion": true,
+ 		"FreeRDP_AsyncUpdate": false,
+ 		"FreeRDP_AsyncChannels": false,
+diff --git a/client/common/test/rdp-testcases/test1.json b/client/common/test/rdp-testcases/test1.json
+--- a/client/common/test/rdp-testcases/test1.json
++++ b/client/common/test/rdp-testcases/test1.json
+@@ -94,6 +94,7 @@
+ 		"FreeRDP_Fullscreen": false,
+ 		"FreeRDP_GrabKeyboard": true,
+ 		"FreeRDP_Decorations": true,
++		"FreeRDP_MouseInvertScroll": false,
+ 		"FreeRDP_MouseMotion": true,
+ 		"FreeRDP_AsyncUpdate": false,
+ 		"FreeRDP_AsyncChannels": false,
+diff --git a/client/common/test/rdp-testcases/test1.unchecked.json b/client/common/test/rdp-testcases/test1.unchecked.json
+--- a/client/common/test/rdp-testcases/test1.unchecked.json
++++ b/client/common/test/rdp-testcases/test1.unchecked.json
+@@ -94,6 +94,7 @@
+ 		"FreeRDP_Fullscreen": false,
+ 		"FreeRDP_GrabKeyboard": true,
+ 		"FreeRDP_Decorations": true,
++		"FreeRDP_MouseInvertScroll": false,
+ 		"FreeRDP_MouseMotion": true,
+ 		"FreeRDP_AsyncUpdate": false,
+ 		"FreeRDP_AsyncChannels": false,
+diff --git a/client/common/test/rdp-testcases/test2.json b/client/common/test/rdp-testcases/test2.json
+--- a/client/common/test/rdp-testcases/test2.json
++++ b/client/common/test/rdp-testcases/test2.json
+@@ -94,6 +94,7 @@
+ 		"FreeRDP_Fullscreen": false,
+ 		"FreeRDP_GrabKeyboard": true,
+ 		"FreeRDP_Decorations": true,
++		"FreeRDP_MouseInvertScroll": false,
+ 		"FreeRDP_MouseMotion": true,
+ 		"FreeRDP_AsyncUpdate": false,
+ 		"FreeRDP_AsyncChannels": false,
+diff --git a/client/common/test/rdp-testcases/test2.unchecked.json b/client/common/test/rdp-testcases/test2.unchecked.json
+--- a/client/common/test/rdp-testcases/test2.unchecked.json
++++ b/client/common/test/rdp-testcases/test2.unchecked.json
+@@ -94,6 +94,7 @@
+ 		"FreeRDP_Fullscreen": false,
+ 		"FreeRDP_GrabKeyboard": true,
+ 		"FreeRDP_Decorations": true,
++		"FreeRDP_MouseInvertScroll": false,
+ 		"FreeRDP_MouseMotion": true,
+ 		"FreeRDP_AsyncUpdate": false,
+ 		"FreeRDP_AsyncChannels": false,
+diff --git a/client/common/test/rdp-testcases/test3.json b/client/common/test/rdp-testcases/test3.json
+--- a/client/common/test/rdp-testcases/test3.json
++++ b/client/common/test/rdp-testcases/test3.json
+@@ -94,6 +94,7 @@
+ 		"FreeRDP_Fullscreen": false,
+ 		"FreeRDP_GrabKeyboard": true,
+ 		"FreeRDP_Decorations": true,
++		"FreeRDP_MouseInvertScroll": false,
+ 		"FreeRDP_MouseMotion": true,
+ 		"FreeRDP_AsyncUpdate": false,
+ 		"FreeRDP_AsyncChannels": false,
+diff --git a/client/common/test/rdp-testcases/test3.unchecked.json b/client/common/test/rdp-testcases/test3.unchecked.json
+--- a/client/common/test/rdp-testcases/test3.unchecked.json
++++ b/client/common/test/rdp-testcases/test3.unchecked.json
+@@ -94,6 +94,7 @@
+ 		"FreeRDP_Fullscreen": false,
+ 		"FreeRDP_GrabKeyboard": true,
+ 		"FreeRDP_Decorations": true,
++		"FreeRDP_MouseInvertScroll": false,
+ 		"FreeRDP_MouseMotion": true,
+ 		"FreeRDP_AsyncUpdate": false,
+ 		"FreeRDP_AsyncChannels": false,
+diff --git a/client/common/test/testRdpFileUTF16.json b/client/common/test/testRdpFileUTF16.json
+--- a/client/common/test/testRdpFileUTF16.json
++++ b/client/common/test/testRdpFileUTF16.json
+@@ -94,6 +94,7 @@
+ 		"FreeRDP_Fullscreen": true,
+ 		"FreeRDP_GrabKeyboard": true,
+ 		"FreeRDP_Decorations": true,
++		"FreeRDP_MouseInvertScroll": false,
+ 		"FreeRDP_MouseMotion": true,
+ 		"FreeRDP_AsyncUpdate": false,
+ 		"FreeRDP_AsyncChannels": false,
+diff --git a/client/common/test/testRdpFileUTF16.unchecked.json b/client/common/test/testRdpFileUTF16.unchecked.json
+--- a/client/common/test/testRdpFileUTF16.unchecked.json
++++ b/client/common/test/testRdpFileUTF16.unchecked.json
+@@ -94,6 +94,7 @@
+ 		"FreeRDP_Fullscreen": true,
+ 		"FreeRDP_GrabKeyboard": true,
+ 		"FreeRDP_Decorations": true,
++		"FreeRDP_MouseInvertScroll": false,
+ 		"FreeRDP_MouseMotion": true,
+ 		"FreeRDP_AsyncUpdate": false,
+ 		"FreeRDP_AsyncChannels": false,
+diff --git a/client/common/test/testRdpFileUTF8.json b/client/common/test/testRdpFileUTF8.json
+--- a/client/common/test/testRdpFileUTF8.json
++++ b/client/common/test/testRdpFileUTF8.json
+@@ -94,6 +94,7 @@
+ 		"FreeRDP_Fullscreen": true,
+ 		"FreeRDP_GrabKeyboard": true,
+ 		"FreeRDP_Decorations": true,
++		"FreeRDP_MouseInvertScroll": false,
+ 		"FreeRDP_MouseMotion": true,
+ 		"FreeRDP_AsyncUpdate": false,
+ 		"FreeRDP_AsyncChannels": false,
+diff --git a/client/common/test/testRdpFileUTF8.unchecked.json b/client/common/test/testRdpFileUTF8.unchecked.json
+--- a/client/common/test/testRdpFileUTF8.unchecked.json
++++ b/client/common/test/testRdpFileUTF8.unchecked.json
+@@ -94,6 +94,7 @@
+ 		"FreeRDP_Fullscreen": true,
+ 		"FreeRDP_GrabKeyboard": true,
+ 		"FreeRDP_Decorations": true,
++		"FreeRDP_MouseInvertScroll": false,
+ 		"FreeRDP_MouseMotion": true,
+ 		"FreeRDP_AsyncUpdate": false,
+ 		"FreeRDP_AsyncChannels": false,
+diff --git a/include/freerdp/settings_types_private.h b/include/freerdp/settings_types_private.h
+index 90988f5cb..ae9f594da 100644
+--- a/include/freerdp/settings_types_private.h
++++ b/include/freerdp/settings_types_private.h
+@@ -430,7 +430,8 @@ struct rdp_settings
+ 	SETTINGS_DEPRECATED(ALIGN64 BOOL PercentScreenUseHeight);  /* 1557 */
+ 	SETTINGS_DEPRECATED(ALIGN64 BOOL DynamicResolutionUpdate); /* 1558 */
+ 	SETTINGS_DEPRECATED(ALIGN64 BOOL GrabMouse);               /* 1559 */
+-	UINT64 padding1601[1601 - 1560];                           /* 1560 */
++	SETTINGS_DEPRECATED(ALIGN64 BOOL MouseInvertScroll);       /* 1560 */
++	UINT64 padding1601[1601 - 1561];                           /* 1561 */
+ 
+ 	/* Miscellaneous */
+ 	SETTINGS_DEPRECATED(ALIGN64 BOOL SoftwareGdi);             /* 1601 */
+diff --git a/libfreerdp/common/settings_getters.c b/libfreerdp/common/settings_getters.c
+index a4894b1e5..523b6253a 100644
+--- a/libfreerdp/common/settings_getters.c
++++ b/libfreerdp/common/settings_getters.c
+@@ -387,6 +387,9 @@ BOOL freerdp_settings_get_bool(WINPR_ATTR_UNUSED const rdpSettings* settings,
+ 		case FreeRDP_MouseHasWheel:
+ 			return settings->MouseHasWheel;
+ 
++		case FreeRDP_MouseInvertScroll:
++			return settings->MouseInvertScroll;
++
+ 		case FreeRDP_MouseMotion:
+ 			return settings->MouseMotion;
+ 
+@@ -1132,6 +1135,10 @@ BOOL freerdp_settings_set_bool(WINPR_ATTR_UNUSED rdpSettings* settings,
+ 			settings->MouseHasWheel = cnv.c;
+ 			break;
+ 
++		case FreeRDP_MouseInvertScroll:
++			settings->MouseInvertScroll = cnv.c;
++			break;
++
+ 		case FreeRDP_MouseMotion:
+ 			settings->MouseMotion = cnv.c;
+ 			break;
+diff --git a/libfreerdp/common/settings_str.h b/libfreerdp/common/settings_str.h
+index 6964e94d4..bbaa6ff8a 100644
+--- a/libfreerdp/common/settings_str.h
++++ b/libfreerdp/common/settings_str.h
+@@ -162,6 +162,7 @@ static const struct settings_str_entry settings_map[] = {
+ 	{ FreeRDP_MaximizeShell, FREERDP_SETTINGS_TYPE_BOOL, "FreeRDP_MaximizeShell" },
+ 	{ FreeRDP_MouseAttached, FREERDP_SETTINGS_TYPE_BOOL, "FreeRDP_MouseAttached" },
+ 	{ FreeRDP_MouseHasWheel, FREERDP_SETTINGS_TYPE_BOOL, "FreeRDP_MouseHasWheel" },
++	{ FreeRDP_MouseInvertScroll, FREERDP_SETTINGS_TYPE_BOOL, "FreeRDP_MouseInvertScroll" },
+ 	{ FreeRDP_MouseMotion, FREERDP_SETTINGS_TYPE_BOOL, "FreeRDP_MouseMotion" },
+ 	{ FreeRDP_MouseUseRelativeMove, FREERDP_SETTINGS_TYPE_BOOL, "FreeRDP_MouseUseRelativeMove" },
+ 	{ FreeRDP_MstscCookieMode, FREERDP_SETTINGS_TYPE_BOOL, "FreeRDP_MstscCookieMode" },
+diff --git a/libfreerdp/core/test/settings_property_lists.h b/libfreerdp/core/test/settings_property_lists.h
+index 7505b68e3..fc17d10d1 100644
+--- a/libfreerdp/core/test/settings_property_lists.h
++++ b/libfreerdp/core/test/settings_property_lists.h
+@@ -112,6 +112,7 @@ static const size_t bool_list_indices[] = {
+ 	FreeRDP_MaximizeShell,
+ 	FreeRDP_MouseAttached,
+ 	FreeRDP_MouseHasWheel,
++	FreeRDP_MouseInvertScroll,
+ 	FreeRDP_MouseMotion,
+ 	FreeRDP_MouseUseRelativeMove,
+ 	FreeRDP_MstscCookieMode,
