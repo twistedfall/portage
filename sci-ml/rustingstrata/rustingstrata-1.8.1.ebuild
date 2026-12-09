@@ -29,6 +29,7 @@ CRATES="
 	clap_derive@4.6.7
 	clap_lex@1.1.1
 	colorchoice@1.0.5
+	console@0.16.6
 	crc32fast@1.5.5
 	crossbeam-deque@0.8.8
 	crossbeam-epoch@0.9.21
@@ -42,6 +43,7 @@ CRATES="
 	derive_builder_core@0.20.2
 	derive_builder_macro@0.20.2
 	either@1.18.0
+	encode_unicode@1.0.0
 	esaxx-rs@0.1.10
 	fdeflate@0.3.7
 	find-msvc-tools@0.1.14
@@ -55,6 +57,7 @@ CRATES="
 	ident_case@1.0.1
 	image@0.25.10
 	image-webp@0.2.4
+	indicatif@0.18.6
 	is_terminal_polyfill@1.70.2
 	itertools@0.11.0
 	itertools@0.12.1
@@ -85,6 +88,7 @@ CRATES="
 	percent-encoding@2.3.2
 	pkg-config@0.3.34
 	png@0.18.1
+	portable-atomic@1.15.0
 	ppv-lite86@0.2.21
 	proc-macro2@1.0.107
 	pxfm@0.1.30
@@ -122,6 +126,7 @@ CRATES="
 	unicode-normalization-alignments@0.1.12
 	unicode-segmentation@1.13.3
 	unicode_categories@0.1.1
+	unit-prefix@0.5.2
 	untrusted@0.9.0
 	ureq@3.5.1
 	ureq-proto@0.7.1
