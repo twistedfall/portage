@@ -44,19 +44,23 @@ CRATES="
 	derive_builder_macro@0.20.2
 	either@1.18.0
 	encode_unicode@1.0.0
+	equivalent@1.0.3
 	esaxx-rs@0.1.10
+	fax@0.2.7
 	fdeflate@0.3.7
 	find-msvc-tools@0.1.14
 	flate2@1.1.11
 	fnv@1.0.7
 	getrandom@0.2.17
 	half@2.7.1
+	hashbrown@0.17.2
 	heck@0.5.0
 	http@1.5.0
 	httparse@1.10.1
 	ident_case@1.0.1
 	image@0.25.10
 	image-webp@0.2.4
+	indexmap@2.15.0
 	indicatif@0.18.6
 	is_terminal_polyfill@1.70.2
 	itertools@0.11.0
@@ -71,6 +75,8 @@ CRATES="
 	macro_rules_attribute-proc_macro@0.2.3
 	memchr@2.8.3
 	memmap2@0.9.11
+	minijinja@3.1.0
+	minijinja-contrib@3.1.0
 	minimal-lexical@0.2.1
 	miniz_oxide@0.8.9
 	miniz_oxide@0.9.1
@@ -107,13 +113,14 @@ CRATES="
 	rustls@0.23.46
 	rustls-pki-types@1.15.1
 	rustls-webpki@0.103.16
-	serde@1.0.229
-	serde_core@1.0.229
-	serde_derive@1.0.229
+	serde@1.0.230
+	serde_core@1.0.230
+	serde_derive@1.0.230
 	serde_json@1.0.151
 	shlex@2.0.1
 	simd-adler32@0.3.10
 	smallvec@1.16.2
+	socket2@0.6.7
 	spm_precompiled@0.1.4
 	strsim@0.11.1
 	subtle@2.6.1
@@ -121,6 +128,7 @@ CRATES="
 	syn@3.0.6
 	thiserror@1.0.69
 	thiserror-impl@1.0.69
+	tiff@0.11.3
 	tokenizers@0.20.4
 	unicode-ident@1.0.26
 	unicode-normalization-alignments@0.1.12
@@ -134,6 +142,7 @@ CRATES="
 	utf8parse@0.2.2
 	wasi@0.11.1+wasi-snapshot-preview1
 	webpki-roots@1.0.11
+	weezl@0.1.12
 	windows-link@0.2.1
 	windows-sys@0.52.0
 	windows-sys@0.61.2
@@ -201,6 +210,11 @@ src_configure() {
 }
 
 src_test() {
+	# This test requires a CUDA device even when the driver library is present.
+	local CARGO_SKIP_TESTS=(
+		cuda::tests::cuda_qsa_gather_turbo_pairs_match_masked_attention
+	)
+
 	# Integration tests can require GPU access, local models or loopback sockets.
 	cargo_src_test --lib --bins
 }
